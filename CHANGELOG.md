@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.56.1](https://github.com/nekomeowww/rc/compare/v0.56.0...v0.56.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* **devices:** wire DRA GPU templates, rc-kube injection, PVC recreate guard, x86sim CLI, and OTel metrics ([#519](https://github.com/nekomeowww/rc/issues/519)) ([60c6a73](https://github.com/nekomeowww/rc/commit/60c6a73935b19d562c9f0acb3397060b23945362))
+* **rc-kube:** treat missing activation.json as empty in enva ([#520](https://github.com/nekomeowww/rc/issues/520)) ([849a59f](https://github.com/nekomeowww/rc/commit/849a59f9a1a4a5f06b1a6e1b1813bb3c8c23471b))
+* **runtime:** format block-mode docker storage in rc-kube initContainer ([#521](https://github.com/nekomeowww/rc/issues/521)) ([2d97e2f](https://github.com/nekomeowww/rc/commit/2d97e2f430ed96791aff6c2a28b4e5e04e3291ff))
+
 ## [0.56.0](https://github.com/nekomeowww/rc/compare/v0.55.0...v0.56.0) (2026-12-17)
 
 
