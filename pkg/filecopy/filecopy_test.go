@@ -42,6 +42,17 @@ func roundTrip(t *testing.T, source, destination string) {
 	require.NoError(t, Unpack(stream, destination))
 }
 
+func TestPackRejectsParentDirectory(t *testing.T) {
+	child := filepath.Join(t.TempDir(), "child")
+	require.NoError(t, os.Mkdir(child, 0o755))
+	t.Chdir(child)
+
+	stream := new(bytes.Buffer)
+	err := Pack(stream, "..")
+	assert.ErrorContains(t, err, "has no name")
+	assert.Zero(t, stream.Len())
+}
+
 func TestDirectoryRoundTrip(t *testing.T) {
 	t.Parallel()
 	requirements := require.New(t)

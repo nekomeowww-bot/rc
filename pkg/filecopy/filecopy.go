@@ -42,7 +42,7 @@ func Pack(output io.Writer, source string) error {
 	}
 
 	base := filepath.Base(source)
-	if base == "." || base == string(filepath.Separator) {
+	if base == "." || base == ".." || base == string(filepath.Separator) {
 		return fmt.Errorf("copy source %q has no name; name a file or directory inside it", source)
 	}
 
