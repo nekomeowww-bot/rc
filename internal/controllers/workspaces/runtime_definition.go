@@ -38,6 +38,7 @@ import (
 	workspacesv1alpha1 "github.com/nekomeowww/rc/apis/kubernetes/workspaces/v1alpha1"
 	"github.com/nekomeowww/rc/internal/managerconfig"
 	rcplatform "github.com/nekomeowww/rc/internal/runtime/platform"
+	"github.com/nekomeowww/rc/pkg/configvalue"
 	"github.com/nekomeowww/rc/pkg/k8s/runtimedef"
 )
 
@@ -76,7 +77,7 @@ type runtimeDefinitionInput struct {
 	Tolerations        []corev1.Toleration
 	Affinity           *corev1.Affinity
 	DockerEnabled      bool
-	HomeBlockVolume    bool
+	HomeVolume         homeVolumeInput
 	HasGPU             bool
 	HasResourceClaims  bool
 	DataPlaneEnabled   bool
@@ -91,7 +92,7 @@ type plannedRuntimeDefinition struct {
 	Placement          rcplatform.Placement
 	HostUsers          *bool
 	UseLXCFS           bool
-	UseBlockHome       bool
+	HomeVolume         homeVolumePlan
 	UseBlockDocker     bool
 	DockerUnprivileged bool
 }
@@ -164,7 +165,13 @@ func planRuntimeDefinition(
 			tolerations = slices.Clone(in.Tolerations)
 		}
 
+		home, rej := planHomeVolume(in.HomeVolume, rcName, nil)
+		if rej != nil {
+			return nil, rej
+		}
+
 		return &plannedRuntimeDefinition{
+			HomeVolume:       home,
 			RuntimeClassName: rcName,
 			Placement: rcplatform.Placement{
 				NodeSelector:     nodeSelector,
@@ -201,12 +208,12 @@ func planRuntimeDefinition(
 	blockSupported := def.SupportsVolumeMode(corev1.PersistentVolumeBlock)
 	dockerUnprivileged := in.DockerEnabled && def.DockerMode() == runtimedef.DockerModeUnprivileged
 	plan := &plannedRuntimeDefinition{
-		RuntimeClassName:   rcName,
-		Definition:         def,
-		Placement:          mergeRuntimePlacement(in, cfg.docker, rcName, def),
-		HostUsers:          hostUsers,
-		UseLXCFS:           def.LXCFSSupported(),
-		UseBlockHome:       in.HomeBlockVolume && blockSupported,
+		RuntimeClassName: rcName,
+		Definition:       def,
+		Placement:        mergeRuntimePlacement(in, cfg.docker, rcName, def),
+		HostUsers:        hostUsers,
+		UseLXCFS:         def.LXCFSSupported(),
+
 		UseBlockDocker:     in.DockerEnabled && cfg.docker.UseBlockVolume() && blockSupported,
 		DockerUnprivileged: dockerUnprivileged,
 	}
@@ -218,12 +225,12 @@ func planRuntimeDefinition(
 		}
 	}
 
-	if in.HomeBlockVolume && !blockSupported {
-		return nil, permanentRejection(
-			reasonIncompatibleRuntimeCapabilities,
-			fmt.Sprintf("RuntimeClass %q does not support volumeMode=Block home PVCs; use Filesystem", rcName),
-		)
+	home, rej := planHomeVolume(in.HomeVolume, rcName, &def)
+	if rej != nil {
+		return nil, rej
 	}
+
+	plan.HomeVolume = home
 
 	if in.HasGPU {
 		rej := validateGPUCapability(rcName, def, cfg)
@@ -424,11 +431,6 @@ func workspaceRuntimeDefinitionInput(
 	dockerCfg DockerConfig,
 	runtimeDefs []configsv1alpha1.RuntimeDefinition,
 ) runtimeDefinitionInput {
-	homeBlockVolume := resolved.homeBlockVolume
-	if !resolved.homeVolumeKnown {
-		homeBlockVolume = resolved.homeBlockVolume || resolved.storage.VolumeModeOrDefault() == corev1.PersistentVolumeBlock
-	}
-
 	return runtimeDefinitionInput{
 		OS:                 resolved.runtime.OS(),
 		Namespace:          workspace.Namespace,
@@ -441,10 +443,49 @@ func workspaceRuntimeDefinitionInput(
 		Tolerations:        workspace.Spec.Tolerations,
 		Affinity:           workspace.Spec.Affinity,
 		DockerEnabled:      workspaceDockerEnabled(workspace, dockerCfg),
-		HomeBlockVolume:    homeBlockVolume,
+		HomeVolume:         resolved.homeVolume,
 		HasGPU:             workspace.Spec.GPU != nil && workspace.Spec.GPU.Count > 0,
 		HasResourceClaims:  len(workspace.Spec.ResourceClaims) > 0,
 		DataPlaneEnabled:   workspace.Spec.DataPlane != nil && workspace.Spec.DataPlane.Enabled,
 		RuntimeDefinitions: runtimeDefs,
 	}
+}
+
+type homeVolumeInput struct {
+	Requested configvalue.Decision[corev1.PersistentVolumeMode]
+	Existing  configvalue.Decision[corev1.PersistentVolumeMode]
+	CloneFrom configvalue.Decision[corev1.PersistentVolumeMode]
+}
+
+type homeVolumePlan struct {
+	Requested configvalue.Decision[corev1.PersistentVolumeMode]
+	Effective corev1.PersistentVolumeMode
+}
+
+// Only new homes with adjustable defaults can change mode. Non-Linux
+// platforms have no RuntimeDefinition, but still honor PVC constraints.
+func planHomeVolume(in homeVolumeInput, class string, def *runtimedef.Definition) (homeVolumePlan, *planRejection) {
+	requested := in.Requested.Or(configvalue.Of(corev1.PersistentVolumeFilesystem, configvalue.SourceBuiltin))
+	constraint := in.Existing.Or(in.CloneFrom)
+	if constraint.IsSet() && requested.IsExplicit() && constraint.ToValue() != requested.ToValue() {
+		return homeVolumePlan{}, permanentRejection(reasonIncompatibleRuntimeCapabilities, fmt.Sprintf("Requested volumeMode=%s conflicts with home PVC volumeMode=%s", requested.ToValue(), constraint.ToValue()))
+	}
+
+	mode := constraint.Or(requested).ToValue()
+	if def != nil && !def.SupportsVolumeMode(mode) {
+		if constraint.IsSet() || !requested.IsDefault() {
+			return homeVolumePlan{}, permanentRejection(reasonIncompatibleRuntimeCapabilities, fmt.Sprintf("RuntimeClass %q does not support volumeMode=%s home PVCs", class, mode))
+		}
+
+		switch {
+		case def.SupportsVolumeMode(corev1.PersistentVolumeFilesystem):
+			mode = corev1.PersistentVolumeFilesystem
+		case def.SupportsVolumeMode(corev1.PersistentVolumeBlock):
+			mode = corev1.PersistentVolumeBlock
+		default:
+			return homeVolumePlan{}, permanentRejection(reasonIncompatibleRuntimeCapabilities, fmt.Sprintf("RuntimeClass %q supports no home volume modes", class))
+		}
+	}
+
+	return homeVolumePlan{Requested: requested, Effective: mode}, nil
 }

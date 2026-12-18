@@ -292,21 +292,21 @@ func (r *WorkspaceWarmPoolReconciler) warmPoolsForRuntimeDefinition(ctx context.
 }
 
 func (r *WorkspaceWarmPoolReconciler) resolveManagerConfig(ctx context.Context, pool *workspacesv1alpha1.WorkspaceWarmPool) reconciledManagerConfig {
-	var evalCtxFn func(DockerConfig, string) managerconfig.EvalContext
-	if pool != nil {
-		evalCtxFn = func(dockerCfg DockerConfig, defaultRuntimeClass string) managerconfig.EvalContext {
-			return warmPoolRolloutEvalContext(pool, dockerCfg, defaultRuntimeClass)
-		}
+	if r.Config == nil || pool == nil {
+		return r.staticManagerConfig()
 	}
 
-	return resolveManagerConfigForTarget(
-		ctx,
-		r.Config,
-		evalCtxFn,
-		r.RolloutMetrics,
-		storagearchive.Config{},
-		r.staticManagerConfig,
-	)
+	snap := r.Config.Current()
+	if snap == nil {
+		return r.staticManagerConfig()
+	}
+
+	target := snap.Resolved().ForWarmPool(pool)
+	target.Rollouts.RecordMetrics(ctx, r.RolloutMetrics)
+	cfg := reconcileHomeConfig(target.ResolvedHomeConfig, storagearchive.Config{})
+	cfg.runnerImage = target.RunnerImage().ToValue()
+
+	return cfg
 }
 
 func (r *WorkspaceWarmPoolReconciler) staticManagerConfig() reconciledManagerConfig {
@@ -317,10 +317,6 @@ func (r *WorkspaceWarmPoolReconciler) staticManagerConfig() reconciledManagerCon
 		podLevelResources: r.PodLevelResources,
 		docker:            r.Docker,
 	}
-}
-
-func warmPoolHomeVolumeMode(pool *workspacesv1alpha1.WorkspaceWarmPool, cfg reconciledManagerConfig) corev1.PersistentVolumeMode {
-	return resolveHomeVolumeMode(&pool.Spec.Storage, cfg.homeVolumeMode)
 }
 
 func warmPoolHomeStorageClass(pool *workspacesv1alpha1.WorkspaceWarmPool, cfg reconciledManagerConfig) string {
@@ -345,7 +341,7 @@ func planWarmPoolRuntimeDefinition(
 		Annotations:        pool.Annotations,
 		RuntimeClassName:   pool.Spec.RuntimeClassName,
 		DockerEnabled:      warmPoolDockerEnabled(pool, cfg.docker),
-		HomeBlockVolume:    warmPoolHomeVolumeMode(pool, cfg) == corev1.PersistentVolumeBlock,
+		HomeVolume:         homeVolumeInput{Requested: requestedHomeMode(&pool.Spec.Storage, cfg)},
 		RuntimeDefinitions: runtimeDefs,
 	}, cfg)
 }
@@ -415,7 +411,7 @@ func (r *WorkspaceWarmPoolReconciler) createWarmPod(
 		},
 		Image:             image,
 		HomeClaim:         homeClaimName,
-		HomeBlockVolume:   rtPlan.UseBlockHome,
+		HomeBlockVolume:   rtPlan.HomeVolume.Effective == corev1.PersistentVolumeBlock,
 		Resources:         pool.Spec.Resources,
 		PodLevelResources: cfg.podLevelResources,
 		HostUsers:         rtPlan.HostUsers,
@@ -427,7 +423,7 @@ func (r *WorkspaceWarmPoolReconciler) createWarmPod(
 		return fmt.Errorf("build warm pool Pod: %w", err)
 	}
 
-	homePVC := buildWarmHomePVC(pool, homeClaimName, cfg, rtPlan.UseBlockHome)
+	homePVC := buildWarmHomePVC(pool, homeClaimName, cfg, rtPlan.HomeVolume.Effective == corev1.PersistentVolumeBlock)
 
 	err = controllerutil.SetControllerReference(pool, homePVC, r.Scheme)
 	if err != nil {
@@ -590,6 +586,11 @@ func warmPoolTemplateHash(
 		lxcfsDir = ""
 	}
 
+	// The effective mode and class are hashed separately from the rest of storage.
+	storage := pool.Spec.Storage
+	storage.VolumeMode = nil
+	storage.StorageClassName = ""
+
 	payload := struct {
 		Image               string
 		Storage             workspacesv1alpha1.PersistentStorageSpec
@@ -612,8 +613,8 @@ func warmPoolTemplateHash(
 		RuntimeDefinition   runtimedef.Definition
 	}{
 		Image:               image,
-		Storage:             pool.Spec.Storage,
-		HomeVolumeMode:      warmPoolHomeVolumeMode(pool, cfg),
+		Storage:             storage,
+		HomeVolumeMode:      rtPlan.HomeVolume.Effective,
 		HomeStorageClass:    warmPoolHomeStorageClass(pool, cfg),
 		Resources:           pool.Spec.Resources,
 		PodLevelResources:   cfg.podLevelResources,
